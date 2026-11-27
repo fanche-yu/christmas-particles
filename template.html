@@ -52,18 +52,60 @@ __AUDIO_ELEMENT__
   music.volume = .65;
   music.preload = 'auto';
   let resumeMusic = false, musicUnlocked = false, musicRequestedAt = 0;
-  function startMusic(event) {
-    if(event&&event.isTrusted){musicUnlocked=true;if(music.paused&&!musicRequestedAt)musicRequestedAt=performance.now();}
-    if(document.hidden||!music.paused)return;
-    const playback=music.play();
-    if(playback)playback.catch(error=>{scene.dataset.musicState=error.name==='NotAllowedError'?'awaiting-gesture':'buffering';});
+  let musicContext=null, musicGain=null, decodedMusic=null, musicSource=null;
+  let musicOffset=0, musicStartedAt=0, musicIntent=false, decodeFailed=false;
+  function noteMusicStart() {
+    scene.dataset.musicState='playing';
+    if(musicRequestedAt){scene.dataset.musicStartDelay=String(Math.round(performance.now()-musicRequestedAt));musicRequestedAt=0;}
   }
-  music.addEventListener('playing',()=>{scene.dataset.musicState='playing';if(musicRequestedAt){scene.dataset.musicStartDelay=String(Math.round(performance.now()-musicRequestedAt));musicRequestedAt=0;}});
-  music.addEventListener('waiting',()=>{scene.dataset.musicState='buffering';});
+  function musicIsPlaying() { return !!musicSource||!music.paused; }
+  function playDecodedMusic() {
+    if(!decodedMusic||!musicContext||musicContext.state!=='running'||!musicIntent||document.hidden||musicSource)return;
+    if(!music.paused)musicOffset=music.currentTime;
+    music.pause();
+    const source=musicContext.createBufferSource();source.buffer=decodedMusic;source.loop=true;source.connect(musicGain);
+    musicOffset%=decodedMusic.duration;source.start(0,musicOffset);musicSource=source;musicStartedAt=musicContext.currentTime;
+    scene.dataset.musicBackend='decoded-buffer';noteMusicStart();
+  }
+  function pauseMusic() {
+    musicIntent=false;
+    if(musicSource){
+      musicOffset=(musicOffset+musicContext.currentTime-musicStartedAt)%decodedMusic.duration;
+      musicSource.stop();musicSource.disconnect();musicSource=null;
+    }
+    music.pause();scene.dataset.musicState='paused';
+  }
+  function startMusic(event) {
+    if(event&&event.isTrusted){musicUnlocked=true;if(!musicIsPlaying()&&!musicRequestedAt)musicRequestedAt=performance.now();}
+    if(document.hidden||musicSource)return;
+    if(musicUnlocked&&musicContext&&!decodeFailed){
+      musicIntent=true;
+      // Unlock on the trusted event; decoding has already started in the background.
+      if(musicContext.state==='running')playDecodedMusic();
+      else musicContext.resume().then(playDecodedMusic).catch(()=>{decodeFailed=true;startMusic();});
+      return;
+    }
+    if(!music.paused)return;
+    const playback=music.play();
+    if(playback)playback.catch(error=>{if(!musicSource)scene.dataset.musicState=error.name==='NotAllowedError'?'awaiting-gesture':'buffering';});
+  }
+  music.addEventListener('playing',()=>{if(!musicSource){scene.dataset.musicBackend='media-element';noteMusicStart();}});
+  music.addEventListener('waiting',()=>{if(!musicSource)scene.dataset.musicState='buffering';});
   music.addEventListener('canplay',()=>{if(musicUnlocked||resumeMusic)startMusic();});
   window.addEventListener('pointerdown', startMusic, { capture: true, passive: true });
   window.addEventListener('pointerup', startMusic, { capture: true, passive: true });
   window.addEventListener('keydown', startMusic, { capture: true });
+  try {
+    const Context=window.AudioContext||window.webkitAudioContext;
+    if(Context){
+      musicContext=new Context({latencyHint:'interactive'});musicGain=musicContext.createGain();musicGain.gain.value=.65;musicGain.connect(musicContext.destination);
+      scene.dataset.musicReady='decoding';
+      fetch(music.currentSrc||music.src).then(response=>response.arrayBuffer()).then(bytes=>musicContext.decodeAudioData(bytes)).then(buffer=>{
+        decodedMusic=buffer;scene.dataset.musicReady='decoded';scene.dataset.musicDuration=buffer.duration.toFixed(3);
+        if(musicIntent&&!document.hidden)startMusic();
+      }).catch(()=>{decodeFailed=true;scene.dataset.musicReady='media-element';if(musicUnlocked&&!document.hidden)startMusic();});
+    }else decodeFailed=true;
+  }catch(_){decodeFailed=true;}
   startMusic();
   if (!gl || !bg || !fg) { showError('请使用支持 WebGL 的浏览器打开'); return; }
   const TAU = Math.PI * 2, FLOOR = -5.55;
@@ -494,8 +536,8 @@ __AUDIO_ELEMENT__
   window.addEventListener('pointermove',e=>{mouseX=clamp(e.clientX/width*2-1,-1,1);mouseY=clamp(e.clientY/height*2-1,-1,1);},{passive:true});
   window.addEventListener('pointerout',e=>{if(e.relatedTarget===null)mouseX=mouseY=0;},{passive:true});
   window.addEventListener('blur',()=>{pointer=null;mouseX=mouseY=0;});
-  document.addEventListener('visibilitychange',()=>{if(document.hidden){resumeMusic=!music.paused;music.pause();cancelAnimationFrame(frame);}else{previous=0;if(running)frame=requestAnimationFrame(render);if(resumeMusic)startMusic();}});
-  window.addEventListener('pagehide',()=>{running=false;cancelAnimationFrame(frame);resumeMusic=resumeMusic||!music.paused;music.pause();});
+  document.addEventListener('visibilitychange',()=>{if(document.hidden){resumeMusic=musicIsPlaying()||musicIntent;pauseMusic();cancelAnimationFrame(frame);}else{previous=0;if(running)frame=requestAnimationFrame(render);if(resumeMusic)startMusic();}});
+  window.addEventListener('pagehide',()=>{running=false;cancelAnimationFrame(frame);resumeMusic=resumeMusic||musicIsPlaying()||musicIntent;pauseMusic();});
   window.addEventListener('pageshow',e=>{if(e.persisted){running=true;previous=0;frame=requestAnimationFrame(render);if(resumeMusic)startMusic();}});
   canvas.addEventListener('webglcontextlost',e=>{e.preventDefault();cancelAnimationFrame(frame);showError('画面暂时暂停，刷新页面即可恢复');});
   async function init(){try{if(!qrImage.complete)await new Promise((resolve,reject)=>{qrImage.onload=resolve;qrImage.onerror=reject;});await qrImage.decode();await document.fonts.ready;buildParticles();resize();frame=requestAnimationFrame(render);}catch(error){showError('画面加载失败，请重新打开文件');console.error(error);}}
